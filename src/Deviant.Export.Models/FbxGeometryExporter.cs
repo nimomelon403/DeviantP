@@ -1595,10 +1595,12 @@ public sealed partial class FbxGeometryExporter
             token.ThrowIfCancellationRequested();
             objects.Add(BuildBinaryModel(model, input.Geometry.Identity, input.Geometry.Revision));
         }
+        var primaryUvSets = BuildPrimaryUvSets(plan, media);
         foreach (var geometry in plan.Geometries.Values.OrderBy(item => item.GeometryId))
         {
             token.ThrowIfCancellationRequested();
-            objects.Add(BuildBinaryGeometry(geometry, input.Geometry.Identity, input.Geometry.Revision, token));
+            objects.Add(BuildBinaryGeometry(geometry, input.Geometry.Identity, input.Geometry.Revision, token,
+                primaryUvSets.GetValueOrDefault(geometry.Primitive.Key, 0)));
         }
         foreach (var material in plan.Materials)
         {
@@ -1687,7 +1689,7 @@ public sealed partial class FbxGeometryExporter
     }
 
     private static FbxBinary7400Node BuildBinaryGeometry(FbxPrimitivePlan plan, ResourceIdentity identity,
-        SourceRevision revision, CancellationToken token)
+        SourceRevision revision, CancellationToken token, int primaryUvSet = 0)
     {
         var primitive = plan.Primitive;
         var children = new List<FbxBinary7400Node>
@@ -1718,7 +1720,8 @@ public sealed partial class FbxGeometryExporter
                 new("ReferenceInformationType", [FbxBinary7400Property.String("Direct")]),
                 new("Tangents", [DoubleArray(checked(tangents.Count * 3), index => Component(new Vector3(tangents[index / 3].X,
                     tangents[index / 3].Y, tangents[index / 3].Z), index % 3))]),
-                new("TangentsW", [DoubleArray(tangents.Count, index => tangents[index].W)])
+                // Flipping V reverses the bitangent direction, so handedness negates.
+                new("TangentsW", [DoubleArray(tangents.Count, index => -tangents[index].W)])
             ]));
             primaryLayer.Add(("LayerElementTangent", 0));
         }
@@ -1734,33 +1737,32 @@ public sealed partial class FbxGeometryExporter
             ]));
             primaryLayer.Add(("LayerElementColor", 0));
         }
-        if (primitive.TextureCoordinates is { } uvSets)
+        foreach (var setIndex in OrderedUvSets(primitive, plan, primaryUvSet))
         {
-            for (var setIndex = 0; setIndex < uvSets.Count; setIndex++)
+            token.ThrowIfCancellationRequested();
+            if (plan.CornerUvSets.TryGetValue(setIndex, out var cornerUv))
             {
-                token.ThrowIfCancellationRequested();
-                var uv = uvSets[setIndex];
+                children.Add(new("LayerElementUV", [FbxBinary7400Property.Int32(setIndex)],
+                [new("Version", [FbxBinary7400Property.Int32(101)]),
+                    new("Name", [FbxBinary7400Property.String($"UVSet{setIndex}")]),
+                    new("MappingInformationType", [FbxBinary7400Property.String("ByPolygonVertex")]),
+                    new("ReferenceInformationType", [FbxBinary7400Property.String("Direct")]),
+                    new("UV", [DoubleArray(checked(cornerUv.Count * 2), index => index % 2 == 0 ?
+                        cornerUv[index / 2].X : 1.0 - cornerUv[index / 2].Y)])]));
+            }
+            else
+            {
+                var uv = primitive.TextureCoordinates![setIndex];
                 children.Add(new("LayerElementUV", [FbxBinary7400Property.Int32(setIndex)],
                 [
                     new("Version", [FbxBinary7400Property.Int32(101)]),
                     new("Name", [FbxBinary7400Property.String($"UVSet{setIndex}")]),
                     new("MappingInformationType", [FbxBinary7400Property.String("ByVertice")]),
                     new("ReferenceInformationType", [FbxBinary7400Property.String("Direct")]),
-                    new("UV", [DoubleArray(checked(uv.Count * 2), index => index % 2 == 0 ? uv[index / 2].X : uv[index / 2].Y)])
+                    new("UV", [DoubleArray(checked(uv.Count * 2), index => index % 2 == 0 ?
+                        uv[index / 2].X : 1.0 - uv[index / 2].Y)])
                 ]));
-                if (setIndex == 0) primaryLayer.Add(("LayerElementUV", 0));
-                else extraUvLayers.Add(setIndex);
             }
-        }
-        foreach (var (setIndex, uv) in plan.CornerUvSets.OrderBy(pair => pair.Key))
-        {
-            token.ThrowIfCancellationRequested();
-            children.Add(new("LayerElementUV", [FbxBinary7400Property.Int32(setIndex)],
-            [new("Version", [FbxBinary7400Property.Int32(101)]),
-                new("Name", [FbxBinary7400Property.String($"UVSet{setIndex}")]),
-                new("MappingInformationType", [FbxBinary7400Property.String("ByPolygonVertex")]),
-                new("ReferenceInformationType", [FbxBinary7400Property.String("Direct")]),
-                new("UV", [DoubleArray(checked(uv.Count * 2), index => index % 2 == 0 ? uv[index / 2].X : uv[index / 2].Y)])]));
             if (setIndex == 0) primaryLayer.Add(("LayerElementUV", 0));
             else extraUvLayers.Add(setIndex);
         }
@@ -1830,10 +1832,12 @@ public sealed partial class FbxGeometryExporter
         var name = $"{texture.Material.Name}_{texture.TextureName}_{texture.Id.ToString(CultureInfo.InvariantCulture)}";
         var scale = texture.UvScale;
         var offset = texture.UvOffset;
+        // Source UVs are flipped for FBX, so the V texture offset mirrors around the 0..1 tile.
+        var flippedOffsetY = 1.0 - (double)scale.Y - offset.Y;
         var inverseScaleX = 1.0 / scale.X;
         var inverseScaleY = 1.0 / scale.Y;
         var inverseOffsetX = -(double)offset.X / scale.X;
-        var inverseOffsetY = -(double)offset.Y / scale.Y;
+        var inverseOffsetY = -flippedOffsetY / scale.Y;
         if (!double.IsFinite(inverseScaleX) || !double.IsFinite(inverseScaleY) ||
             !double.IsFinite(inverseOffsetX) || !double.IsFinite(inverseOffsetY))
             throw Error("MaterialUvTransformInvalid", "A material UV transform cannot be represented by FBX texture properties.",
@@ -1893,13 +1897,60 @@ public sealed partial class FbxGeometryExporter
             new("FileName", [FbxBinary7400Property.String(texture.Video.RelativePath)]),
             new("RelativeFilename", [FbxBinary7400Property.String(texture.Video.RelativePath)]),
             new("ModelUVScaling", [FbxBinary7400Property.Double(scale.X), FbxBinary7400Property.Double(scale.Y)]),
-            new("ModelUVTranslation", [FbxBinary7400Property.Double(offset.X), FbxBinary7400Property.Double(offset.Y)]),
+            new("ModelUVTranslation", [FbxBinary7400Property.Double(offset.X), FbxBinary7400Property.Double(flippedOffsetY)]),
             new("Properties70", children: properties)]);
+    }
+
+    private static IReadOnlyList<int> OrderedUvSets(MeshPrimitive primitive, FbxPrimitivePlan plan, int primaryUvSet)
+    {
+        var indices = new List<int>();
+        var sourceCount = primitive.TextureCoordinates?.Count ?? 0;
+        for (var index = 0; index < sourceCount; index++) indices.Add(index);
+        indices.AddRange(plan.CornerUvSets.Keys.Where(index => !indices.Contains(index)).OrderBy(index => index));
+        if (primaryUvSet > 0 && indices.Remove(primaryUvSet)) indices.Insert(0, primaryUvSet);
+        return indices;
+    }
+
+    /// <summary>
+    /// Blender ignores each FBX texture's UVSet property and samples every image with the first imported
+    /// UV layer, so the layer used by the primary (diffuse) texture is emitted first.
+    /// </summary>
+    private static Dictionary<string, int> BuildPrimaryUvSets(FbxPlan plan, FbxMediaPlan media)
+    {
+        static int Priority(string property) => property switch
+        {
+            "DiffuseColor" => 0,
+            "TransparentColor" => 1,
+            "NormalMap" => 2,
+            _ => 3
+        };
+        var texturesByMaterial = media.Textures.GroupBy(texture => texture.Material.Key, StringComparer.Ordinal)
+            .ToDictionary(group => group.Key, group => group.OrderBy(texture => Priority(texture.MaterialProperty))
+                .ThenBy(texture => texture.Id).ToArray(), StringComparer.Ordinal);
+        var result = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var geometry in plan.Geometries.Values)
+        {
+            int? bestPriority = null;
+            var bestSet = 0;
+            foreach (var materialKey in geometry.MaterialKeys)
+            {
+                if (!texturesByMaterial.TryGetValue(materialKey, out var textures)) continue;
+                foreach (var texture in textures)
+                {
+                    var priority = Priority(texture.MaterialProperty);
+                    if (bestPriority is not null && priority >= bestPriority) continue;
+                    bestPriority = priority;
+                    bestSet = texture.TextureCoordinateSet;
+                }
+            }
+            if (bestPriority is not null) result[geometry.Primitive.Key] = bestSet;
+        }
+        return result;
     }
 
     private static FbxBinary7400Node VectorLayer(string nodeName, string valuesName, string layerName,
         IReadOnlyList<Vector3> values) => new(nodeName, [FbxBinary7400Property.Int32(0)],
-    [new("Version", [FbxBinary7400Property.Int32(101)]), new("Name", [FbxBinary7400Property.String(layerName)]),
+        [new("Version", [FbxBinary7400Property.Int32(101)]), new("Name", [FbxBinary7400Property.String(layerName)]),
         new("MappingInformationType", [FbxBinary7400Property.String("ByVertice")]),
         new("ReferenceInformationType", [FbxBinary7400Property.String("Direct")]),
         new(valuesName, [DoubleArray(checked(values.Count * 3), index => Component(values[index / 3], index % 3))])]);
@@ -2034,10 +2085,12 @@ public sealed partial class FbxGeometryExporter
             token.ThrowIfCancellationRequested();
             WriteModel(writer, model, decoded.Identity, decoded.Revision);
         }
+        var primaryUvSets = BuildPrimaryUvSets(plan, media);
         foreach (var geometry in plan.Geometries.Values.OrderBy(item => item.GeometryId))
         {
             token.ThrowIfCancellationRequested();
-            WriteGeometry(writer, geometry, decoded.Identity, decoded.Revision, token);
+            WriteGeometry(writer, geometry, decoded.Identity, decoded.Revision, token,
+                primaryUvSets.GetValueOrDefault(geometry.Primitive.Key, 0));
         }
         foreach (var material in plan.Materials)
         {
@@ -2084,7 +2137,7 @@ public sealed partial class FbxGeometryExporter
     }
 
     private static void WriteGeometry(TextWriter writer, FbxPrimitivePlan plan, ResourceIdentity identity,
-        SourceRevision revision, CancellationToken token)
+        SourceRevision revision, CancellationToken token, int primaryUvSet = 0)
     {
         var primitive = plan.Primitive;
         writer.WriteLine($"\tGeometry: {plan.GeometryId}, \"Geometry::{Escape(primitive.Key)}\", \"Mesh\" {{");
@@ -2112,7 +2165,7 @@ public sealed partial class FbxGeometryExporter
             writer.WriteLine($"\t\tLayerElementTangent: 0 {{ Version: 101 Name: \"Tangent\" MappingInformationType: \"ByVertice\" ReferenceInformationType: \"Direct\" Tangents: *{tangents.Count * 3} {{ a: ");
             WriteValues(writer, tangents.Count, index => Format(new Vector3(tangents[index].X, tangents[index].Y, tangents[index].Z)), token);
             writer.WriteLine($"\n\t\t\t}} TangentsW: *{tangents.Count} {{ a: ");
-            WriteValues(writer, tangents.Count, index => Format(tangents[index].W), token);
+            WriteValues(writer, tangents.Count, index => Format(-tangents[index].W), token);
             writer.WriteLine(" } }");
             primaryLayer.Add(("LayerElementTangent", 0));
         }
@@ -2123,24 +2176,22 @@ public sealed partial class FbxGeometryExporter
             writer.WriteLine(" } }");
             primaryLayer.Add(("LayerElementColor", 0));
         }
-        if (primitive.TextureCoordinates is { } uvSets)
-        {
-            for (var index = 0; index < uvSets.Count; index++)
-            {
-                token.ThrowIfCancellationRequested();
-                writer.WriteLine($"\t\tLayerElementUV: {index} {{ Version: 101 Name: \"UVSet{index}\" MappingInformationType: \"ByVertice\" ReferenceInformationType: \"Direct\" UV: *{uvSets[index].Count * 2} {{ a: ");
-                WriteValues(writer, uvSets[index].Count, vertex => Format(uvSets[index][vertex]), token);
-                writer.WriteLine(" } }");
-                if (index == 0) primaryLayer.Add(("LayerElementUV", index));
-                else additionalUvLayers.Add(index);
-            }
-        }
-        foreach (var (setIndex, uv) in plan.CornerUvSets.OrderBy(pair => pair.Key))
+        foreach (var setIndex in OrderedUvSets(primitive, plan, primaryUvSet))
         {
             token.ThrowIfCancellationRequested();
-            writer.WriteLine($"\t\tLayerElementUV: {setIndex} {{ Version: 101 Name: \"UVSet{setIndex}\" MappingInformationType: \"ByPolygonVertex\" ReferenceInformationType: \"Direct\" UV: *{uv.Count * 2} {{ a: ");
-            WriteValues(writer, uv.Count, corner => Format(uv[corner]), token);
-            writer.WriteLine(" } }");
+            if (plan.CornerUvSets.TryGetValue(setIndex, out var uv))
+            {
+                writer.WriteLine($"\t\tLayerElementUV: {setIndex} {{ Version: 101 Name: \"UVSet{setIndex}\" MappingInformationType: \"ByPolygonVertex\" ReferenceInformationType: \"Direct\" UV: *{uv.Count * 2} {{ a: ");
+                WriteValues(writer, uv.Count, corner => FormatFlippedUv(uv[corner]), token);
+                writer.WriteLine(" } }");
+            }
+            else
+            {
+                var uvSet = primitive.TextureCoordinates![setIndex];
+                writer.WriteLine($"\t\tLayerElementUV: {setIndex} {{ Version: 101 Name: \"UVSet{setIndex}\" MappingInformationType: \"ByVertice\" ReferenceInformationType: \"Direct\" UV: *{uvSet.Count * 2} {{ a: ");
+                WriteValues(writer, uvSet.Count, vertex => FormatFlippedUv(uvSet[vertex]), token);
+                writer.WriteLine(" } }");
+            }
             if (setIndex == 0) primaryLayer.Add(("LayerElementUV", 0));
             else additionalUvLayers.Add(setIndex);
         }
@@ -2251,13 +2302,14 @@ public sealed partial class FbxGeometryExporter
         writer.WriteLine($"\t\tFileName: \"{Escape(texture.Video.RelativePath)}\"");
         writer.WriteLine($"\t\tRelativeFilename: \"{Escape(texture.Video.RelativePath)}\"");
         writer.WriteLine($"\t\tModelUVScaling: {Format(texture.UvScale)}");
-        writer.WriteLine($"\t\tModelUVTranslation: {Format(texture.UvOffset)}");
+        writer.WriteLine($"\t\tModelUVTranslation: {Format(texture.UvOffset.X)},{Format(1.0 - (double)texture.UvScale.Y - texture.UvOffset.Y)}");
         writer.WriteLine("\t\tProperties70: {");
-        // FBX stores texture-to-UV; source bindings transform UV-to-texture.
+        // FBX stores texture-to-UV; source bindings transform UV-to-texture. Source UVs are flipped
+        // for FBX, so the V offset mirrors around the 0..1 tile.
         WriteNumericProperty(writer, "Scaling", "Vector3D", "",
             $"{Format(1.0 / texture.UvScale.X)},{Format(1.0 / texture.UvScale.Y)},1");
         WriteNumericProperty(writer, "Translation", "Vector3D", "",
-            $"{Format(-(double)texture.UvOffset.X / texture.UvScale.X)},{Format(-(double)texture.UvOffset.Y / texture.UvScale.Y)},0");
+            $"{Format(-(double)texture.UvOffset.X / texture.UvScale.X)},{Format(-(1.0 - (double)texture.UvScale.Y - texture.UvOffset.Y) / texture.UvScale.Y)},0");
         WriteProperty(writer, "UVSet", "KString", "", $"UVSet{texture.TextureCoordinateSet.ToString(CultureInfo.InvariantCulture)}");
         if (texture.Map is { } materialMap)
         {
@@ -2469,6 +2521,7 @@ public sealed partial class FbxGeometryExporter
     private static string Format(float value) => value.ToString("R", CultureInfo.InvariantCulture);
     private static string Format(double value) => value.ToString("R", CultureInfo.InvariantCulture);
     private static string Format(Vector2 value) => $"{Format(value.X)},{Format(value.Y)}";
+    private static string FormatFlippedUv(Vector2 value) => $"{Format(value.X)},{Format(1.0 - value.Y)}";
     private static string Format(Vector3 value) => $"{Format(value.X)},{Format(value.Y)},{Format(value.Z)}";
     private static string Format(Vector4 value) => $"{Format(value.X)},{Format(value.Y)},{Format(value.Z)},{Format(value.W)}";
     private static string Escape(string value)

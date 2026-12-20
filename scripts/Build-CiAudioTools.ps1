@@ -45,13 +45,24 @@ $archives = @(
     @{ file='ffmpeg.zip'; url='https://github.com/FFmpeg/FFmpeg/archive/330caae0c1acccd2222edc52a05940c574561ce5.zip' },
     @{ file='vgmstream.zip'; url='https://github.com/vgmstream/vgmstream/archive/7dc938fa2f210943b37c7b6511852b516ef432ab.zip' },
     @{ file='ww2ogg.zip'; url='https://github.com/hcs64/ww2ogg/archive/4b4ca8ec4079a42488aae6344c3c52165e210eec.zip' },
-    @{ file='revorb.zip'; url='https://github.com/ItsBranK/ReVorb/archive/3b69589891a2200feb16beb9f082d31afed18044.zip' },
     @{ file='ogg.zip'; url='https://github.com/xiph/ogg/archive/refs/tags/v1.3.6.zip' },
     @{ file='vorbis.zip'; url='https://github.com/xiph/vorbis/archive/refs/tags/v1.3.7.zip' }
 )
 foreach ($archive in $archives) {
     Get-SourceArchive $archive.url (Join-Path $sources $archive.file)
 }
+
+# The upstream ReVorb repository is no longer available; package the vendored v1.0 sources.
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$revorbVendor = Join-Path $repositoryRoot 'third_party'
+if (!(Test-Path -LiteralPath (Join-Path $revorbVendor 'ReVorb-1.0/revorb.cpp') -PathType Leaf)) {
+    throw 'Bundled ReVorb source is missing.'
+}
+$revorbStage = Join-Path $buildRoot 'revorb-archive'
+if (Test-Path -LiteralPath $revorbStage) { Remove-Item -LiteralPath $revorbStage -Recurse -Force }
+New-Item -ItemType Directory -Path $revorbStage -Force | Out-Null
+Copy-Item -LiteralPath (Join-Path $revorbVendor 'ReVorb-1.0') -Destination (Join-Path $revorbStage 'ReVorb-1.0') -Recurse
+[IO.Compression.ZipFile]::CreateFromDirectory($revorbStage, (Join-Path $sources 'revorb.zip'))
 
 $bundleSources = Join-Path $destinationRoot 'sources'
 $bundleBuild = Join-Path $destinationRoot 'build'
